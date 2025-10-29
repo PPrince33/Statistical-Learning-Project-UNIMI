@@ -1,0 +1,150 @@
+---
+title: "Stats Learning Supervised"
+author: "Precious Prince"
+date: "2025-10-23"
+output: html_document
+---
+
+# Step 0: Load the required packages
+```{r}
+library(StatsBombR)
+library(dplyr)
+library(purrr)
+```
+# Step 1: StatsBomb Data Loading
+## Step 1.1: Load free competitions & matches
+```{r}
+Comp <- FreeCompetitions()
+Matches <- FreeMatches(Comp)
+cat("Total competitions found:", nrow(Comp), "\n")
+cat("Total matches found:", nrow(Matches), "\n")
+```
+## Step 1.2: Get all shot events for all matches
+```{r}
+safe_get_match <- safely(get.matchFree)
+ShotsList <- list()
+
+for (i in 1:nrow(Matches)) {
+  match_id <- Matches[i, "match_id"]
+  cat(sprintf("Processing match %d of %d (ID: %s)\n", i, nrow(Matches), match_id))
+
+  # Get match data safely
+  match_data <- safe_get_match(Matches[i, ])
+
+  if (!is.null(match_data$result) && !inherits(match_data$result, "try-error")) {
+    match_events <- match_data$result
+
+    # Filter only shots
+    match_shots <- match_events %>%
+      filter(type.name == "Shot")
+
+    if (nrow(match_shots) > 0) {
+      ShotsList[[length(ShotsList) + 1]] <- match_shots
+    }
+  } else {
+    cat(sprintf("⚠️ Skipped match %d (ID: %s) - Data not available or error occurred.\n", i, match_id))
+  }
+}
+# Combine all shot lists into one dataframe
+AllShots <- bind_rows(ShotsList)
+cat("\nTotal raw shot events collected:", nrow(AllShots), "\n")
+
+```
+## Step 1.3: Clean the raw shots data using StatsBombR::allclean
+```{r}
+# Assuming 'AllShots' exists and is the raw data
+ncol(AllShots)
+# Store the clean data in the consistent variable 'SB_shots_clean'
+SB_shots_clean <- allclean(AllShots)
+cat("Total clean shot events after StatsBombR::allclean:", nrow(SB_shots_clean), "\n")
+
+```
+# Step 2: Data processing
+## Step 2.1: Remove columns that are entirely NA
+```{r}
+cat("Original columns:", ncol(SB_shots_clean), "\n")
+# Filter out entirely NA columns, updating the same variable
+SB_shots_clean <- SB_shots_clean %>%
+  select(where(~ !all(is.na(.))))
+
+cat("After cleaning:", ncol(SB_shots_clean), "\n")
+
+
+```
+## Step 2.2: Filtering columns that for xg
+```{r}
+# y = Goal (binary). DO NOT use shot.statsbomb_xg as a feature.
+SB_shots_clean <- SB_shots_clean %>%
+  mutate(
+    Goal = as.integer(shot.outcome.name == "Goal")
+  ) %>%
+  # Keep only features known at shot time (use 'select' to filter columns)
+  select(
+    Goal,
+    location.x, location.y,
+    DistToGoal, AngleToGoal,
+    DistToKeeper, AngleToKeeper, AngleDeviation,
+    `shot.body_part.name`, `shot.technique.name`, `shot.type.name`,
+    shot.first_time, shot.one_on_one, shot.follows_dribble, shot.kick_off, shot.aerial_won,
+    under_pressure,
+    `play_pattern.name`,
+    period, minute, second, ElapsedTime,
+    # Check if these are available post-allclean/in your data:
+    `location.x.GK`, `location.y.GK`,
+    density, density.incone, DefendersInCone, DefendersBehindBall, AttackersBehindBall,
+    `distance.ToD1`, `distance.ToD2`, InCone.GK, DefArea,
+    avevelocity
+  )
+
+# Drop columns that are entirely NA after selection (robustness)
+SB_shots_clean <- SB_shots_clean %>% select(where(~ !all(is.na(.))))
+
+# Convert logicals/characters to factors where appropriate (CRITICAL CORRECTION: Use SB_shots_clean)
+fact_cols <- c("shot.body_part.name","shot.technique.name","shot.type.name",
+               "play_pattern.name","under_pressure","shot.first_time",
+               "shot.one_on_one","shot.follows_dribble","shot.kick_off","shot.aerial_won",
+               "period")
+# Ensure conversion happens on the current, correct object: SB_shots_clean
+SB_shots_clean <- SB_shots_clean %>%
+  # Use intersect to only try to convert columns that actually exist in the current data
+  mutate(across(all_of(intersect(fact_cols, names(.))), ~ as.factor(.)))
+```
+## Step 2.3: Replace NA with FALSE in all logical columns
+```{r}
+SB_shots_clean <- SB_shots_clean %>%
+  mutate(across(where(is.logical), ~ replace(., is.na(.), FALSE)))
+```
+## Step 2.4: Remove rows where DistToKeeper is NA
+```{r}
+SB_shots_clean <- SB_shots_clean %>%
+  filter(!is.na(DistToKeeper))
+```
+## Step 2.4: Data for xg saved
+```{r}
+write.csv(SB_shots_clean, '/Users/preciousprince/Desktop/Stats Learning/Supervised/SB_shots.csv', row.names = FALSE)
+
+cat("File saved successfully as 'ShotsModel_data.csv' in your current working directory:\n")
+print(getwd())
+```
+
+
+```{r}
+
+```
+
+```{r}
+
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
+```
