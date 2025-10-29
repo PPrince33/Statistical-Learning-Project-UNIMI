@@ -1,0 +1,483 @@
+---
+title: "Stats Learning Unsupervised"
+author: "Precious Prince"
+date: "2025-10-23"
+output: html_document
+---
+
+# Step 0: Load the required packages
+```{r}
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(recipes)
+library(factoextra)
+library(cluster)
+library(ggplot2)
+library(ggrepel)
+library(broom)
+library(patchwork)
+library(skimr)
+library(dplyr)
+library(ggcorrplot)
+library(factoextra)
+library(caret)
+library(fmsb)
+library(RColorBrewer)
+library(scales)
+library(tidyverse)
+library(tidyr)
+```
+
+# Step 1: Load file
+```{r}
+# Link for the data: 
+excel_path <- '/Users/preciousprince/Desktop/Stats Learning/Unsupervised/top5league_data.xlsx'
+
+
+df <- read_excel(excel_path)
+
+colnames(df)
+df <- df %>% janitor::clean_names()
+names(df)
+names(df %>% clean_names())
+```
+
+# Step 2: Clean names + engineer per-90 & ratio features
+```{r}
+
+df_feat <- df %>%
+  clean_names() %>%  
+  rename(
+    team     = squad,
+    league   = comp,
+    n90      = x90s,
+    rank = rank
+  ) %>%
+  mutate(
+    # --- ensure numeric before math
+    across(c(pass_att, pass_tot_dist, pass_long_att, pass_prg, pass_final3rd_cop,
+             poss, touches_def_3rd, touches_mid_3rd, touches_att_3rd,
+             npx_g, shots, so_t, tkl_int, recov, aerial_duel_won_percent,carres_prg), 
+           ~ as.numeric(.x)),
+
+    # --- safety: avoid divide-by-zero
+    n90 = as.numeric(n90),
+    n90 = ifelse(is.na(n90) | n90 <= 0, NA_real_, n90),
+
+    # ---------- Passing / progression ----------
+    passes_per90        = pass_att / n90,
+    avg_pass_length     = pass_tot_dist / pmax(pass_att, 1),            
+    share_long_balls    = pass_long_att / pmax(pass_att, 1),
+    share_prog_passes   = pass_prg / pmax(pass_att, 1),
+    share_final3rd_pass = pass_final3rd_cop / pmax(pass_att, 1),
+
+    # ---------- Possession / territory ----------
+    poss_pct            = poss,                                        
+    total_touches       = touches_def_3rd + touches_mid_3rd + touches_att_3rd,
+    share_att_third_tch = touches_att_3rd / pmax(total_touches, 1),
+    carres_prg_per90    = carres_prg / n90,
+
+    # ---------- Attack ----------
+    npxg_per90          = npx_g / n90,
+    shots_per90         = shots / n90,
+    sot_rate            = so_t / pmax(shots, 1),
+    
+    # ---------- Defense / duels ----------
+    tkl_int_per90       = tkl_int / n90,
+    recov_per90         = recov / n90,
+    aerial_win_pct      = aerial_duel_won_percent
+  ) %>%
+  select(
+    team, league, n90,rank,
+    passes_per90, avg_pass_length, share_long_balls, share_prog_passes, share_final3rd_pass,
+    poss_pct, share_att_third_tch,
+    npxg_per90, shots_per90, sot_rate,touches_def_3rd, touches_mid_3rd,
+    tkl_int_per90, recov_per90, aerial_win_pct, carres_prg_per90
+  )
+
+# quick peek
+glimpse(df_feat)
+
+
+```
+# Step 3: Data Exploration (EDA)
+## Step 3.1: Basic structure and summary
+```{r}
+skim(df_feat)
+```
+
+## Step 3.2: Correlation heatmap
+```{r}
+num_df <- df_feat %>%
+  select(-team, -league,-rank)
+
+corr_mat <- cor(num_df, use = "pairwise.complete.obs")
+
+ggcorrplot(corr_mat,
+           hc.order = TRUE,
+           type = "lower",
+           lab = TRUE,
+           lab_size = 2,
+           title = "Correlation Heatmap of Team Style Metrics")
+```
+## Step 3.3: League-level comparisons
+```{r}
+df_feat %>%
+  group_by(league) %>%
+  summarise(across(where(is.numeric), mean, na.rm = TRUE)) %>%
+  pivot_longer(-league) %>%
+  ggplot(aes(x = league, y = value, fill = league)) +
+  geom_col(show.legend = TRUE, position = "dodge") +   # 👈 keep legend visible
+  facet_wrap(~ name, scales = "free_y") +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),      # 👈 hides x-axis labels
+    axis.ticks.x = element_blank(),     # 👈 hides x-axis ticks
+    legend.position = "bottom",         # 👈 move legend below
+    legend.title = element_blank(),     # 👈 remove "league" title from legend
+    panel.grid.major.x = element_blank() # 👈 optional: clean vertical grid lines
+  ) +
+  labs(
+    title = "Average Team Stats by League (2024/25)",
+    subtitle = "Each bar shows mean metric value per league",
+    x = NULL,
+    y = "Mean Value"
+  )
+```
+
+## Step 3.4: Distribution plots for key features
+```{r}
+df_feat %>%
+  pivot_longer(c(avg_pass_length, poss_pct, share_long_balls, npxg_per90),
+               names_to = "metric", values_to = "value") %>%
+  ggplot(aes(x = value, fill = league)) +
+  geom_histogram(bins = 20, alpha = 0.7, position = "identity") +
+  facet_wrap(~ metric, scales = "free") +
+  theme_minimal() +
+  labs(title = "Distribution of Key Playing Style Metrics",
+       x = "", y = "Count")
+```
+
+## Step 3.5: Avg Pass Length vs. xG per 90
+```{r}
+ggplot(df_feat, aes(x = avg_pass_length, y = npxg_per90, color = league)) +
+  geom_point(size = 3) +
+  ggrepel::geom_text_repel(aes(label = team), max.overlaps = 20) +
+  theme_minimal() +
+  labs(title = "Avg Pass Length vs. xG per 90",
+       subtitle = "Identifying Direct vs. Possession-heavy Teams",
+       x = "Average Pass Length (Yards)", y = "xG per 90 mins")
+```
+
+## Step 4 — Scale Within Each League
+```{r}
+df_scaled <- df_feat %>%
+  group_by(league) %>%
+  mutate(
+    across(
+      where(is.numeric) & !matches("n90") & !matches("rank"),  # keep n90 unscaled
+      ~ as.numeric(scale(.x)),               # scale within each league
+      .names = "{.col}_z"                   # add suffix "_z" for clarity
+    )
+  ) %>%
+  ungroup()
+df_scaled %>%
+  select(team, rank,league, ends_with("_z")) %>%
+  glimpse()
+# Final input for K-Means
+X_scaled <- df_scaled %>%
+  select(ends_with("_z")) %>%
+  drop_na()
+
+meta <- df_scaled %>%
+  filter(!is.na(rowSums(select(df_scaled, ends_with("_z"))))) %>%
+  select(team, league,rank)
+```
+
+
+```{r}
+# Before scaling
+corr_before <- cor(select(df_feat, -team, -league), use = "pairwise.complete.obs")
+ggcorrplot(corr_before, type = "lower", lab=TRUE,lab_size = 2.5,title = "Before Scaling")
+
+# After scaling within league
+corr_after <- cor(X_scaled, use = "pairwise.complete.obs")
+ggcorrplot(corr_after, type = "lower",lab=TRUE,lab_size = 2.5, title = "After Within-League Scaling")
+```
+
+# Step 5 — Remove Highly Correlated Features
+```{r}
+
+# Compute correlation matrix on scaled variables
+corr_mat <- cor(X_scaled, use = "pairwise.complete.obs")
+
+# Find indices of highly correlated variables (|r| > 0.75)
+high_corr <- findCorrelation(corr_mat, cutoff = 0.75, names = FALSE)
+
+# See which features were dropped
+dropped_features <- names(X_scaled)[high_corr]
+cat("Dropped highly correlated features:\n")
+print(dropped_features)
+
+# Keep the reduced feature set
+X_reduced <- X_scaled[, -high_corr]
+
+# Check remaining features
+cat("\nRemaining features used for clustering:\n")
+print(colnames(X_reduced))
+
+```
+
+# Step 6 — Choosing the Optimal Number of Clusters (k)
+## Step 6.1 — Elbow Method (WSS plot)
+```{r}
+
+
+set.seed(42)
+
+fviz_nbclust(
+  X_reduced, 
+  kmeans, 
+  method = "wss", 
+  k.max = 10, 
+  nstart = 50
+) +
+  labs(
+    title = "Elbow Method — Optimal Number of Clusters",
+    subtitle = "Look for the 'elbow' where WSS drop slows down",
+    x = "Number of Clusters (k)",
+    y = "Total Within-Cluster Sum of Squares"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+## Step 6.2 — Silhouette Method (cluster separation)
+```{r}
+fviz_nbclust(
+  X_reduced,
+  kmeans,
+  method = "silhouette",
+  k.max = 10,
+  nstart = 50
+) +
+  labs(
+    title = "Silhouette Method — Cluster Separation Quality",
+    subtitle = "Higher silhouette width = better-defined clusters",
+    x = "Number of Clusters (k)",
+    y = "Average Silhouette Width"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+## Step 6.3 — PCA
+```{r}
+pca <- prcomp(X_reduced, scale. = FALSE)
+pca_df <- as_tibble(pca$x[, 1:2]) %>%
+  bind_cols(meta)
+
+ggplot(pca_df, aes(x = PC1, y = PC2, color = league)) +
+  geom_point(size = 3, alpha = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "Teams Projected in PCA Space",
+    subtitle = "Before Clustering — Each point = team",
+    x = "Principal Component 1",
+    y = "Principal Component 2"
+  )
+```
+
+# Step 7 — Final K-Means with k = 6
+```{r}
+set.seed(42)
+k_final <- 6
+
+km_final <- kmeans(X_reduced, centers = k_final, nstart = 50)
+
+meta$cluster <- km_final$cluster
+table(meta$cluster)
+
+```
+# Step 8 — Cluster Profiling (for interpretation)
+```{r}
+cluster_profiles <- cbind(meta, X_scaled) %>%
+  group_by(cluster) %>%
+  summarise(across(where(is.numeric), mean, na.rm = TRUE))
+
+cluster_profiles
+
+```
+	•	Positive values (> 0) → this feature is higher than average for this cluster
+	•	Negative values (< 0) → this feature is lower than average for this cluster
+	•	Around 0 → close to the global mean
+
+Cluster - Style Name - Football Interpretation
+6	Total Football Dominance	These teams maximize high-value attacking actions (high xG) through high possession and skillful ball progression (carries). They minimize long balls, emphasizing short-passing build-up, and their low tackle/interception rate suggests less time spent defending, which aligns with elite possession-based dominance.
+3	Counter-Pressing Directness:	The most direct style (highest long balls) but paradoxically with the shortest average pass length (perhaps due to many short passes after turnovers). Their intense tackling/intercepting and lowest pass volume suggests a chaotic, high-turnover style focused on winning the ball back and immediately moving it long.
+2	Deep Block & Aerial Reliance:	This cluster spends the most time defending in their own third (+1.46) and is heavily engaged in defensive third tackling. They excel in the air and have extremely low attacking metrics (xG and final third success). This is a textbook example of a defensive deep block that is aerially strongbut ineffective in attack.
+4	Conservative Long-Ball Attackers:	These teams use longer passes and long ballsfrequently to progress the ball and attack, but they are relatively inefficient in their shooting (sot rateis below average). They are direct in progression but not high-volume or highly accurate shooters.
+5	Possession-Adverse Low Block:	The lowest possession and lowest aerial win rateare the defining features. They are a low block that concedes both the ball and aerial duels. They prioritize stability and defense over all else, as noted, making them a more passive version of a deep-sitting team compared to Cluster 2.
+1	Controlled Build-Up & Counterpress:	These teams are near-average in possession but elite at recovering the ball and high in tackles/interceptions (the primary defensive actions). They use short passes (low long balls) to build up patiently. The high recovery/tackle rate suggests a focus on the immediate counterpressafter a turnover, defining a controlled build-up approach.
+
+# Step 9 — Combine Teams, Leagues, and Clusters
+```{r}
+if (!"cluster" %in% names(meta)) {
+  meta$cluster <- km_final$cluster
+}
+
+# ✅ Combine all info — safely reference cluster column
+team_clusters <- df_feat %>%
+  select(team, league, rank) %>%
+  mutate(cluster = meta$cluster) %>%       # safer than bind_cols
+  arrange(.data$cluster, league, rank)       # use .data$ to avoid function-name clash
+# My labels for clusters
+cluster_labels <- c(
+  "Controlled Build-Up & Counterpress",
+  "Deep Block & Aerial Reliance",
+  "Counter-Pressing Directness",
+  "Conservative Long-Ball Attackers",
+  "Possession-Adverse Low Block",
+  "Total Football Dominance"
+)
+team_clusters <- team_clusters %>%
+  mutate(cluster_name = cluster_labels[cluster])
+team_clusters
+```
+# Step 10 — PCA with team and clustering
+```{r}
+
+
+# PCA for visualization
+pca_final <- prcomp(X_reduced, scale. = FALSE)
+pca_df <- as_tibble(pca_final$x[, 1:2]) %>%
+  bind_cols(meta)
+
+# Plot with team labels
+ggplot(pca_df, aes(x = PC1, y = PC2, color = factor(cluster))) +
+  geom_point(size = 3, alpha = 0.8) +
+  ggrepel::geom_text_repel(aes(label = team), size = 3, max.overlaps = 30) +
+  theme_minimal(base_size = 13) +
+  scale_color_brewer(palette = "Dark2") +
+  labs(
+    title = "K-Means (k=6) — Football Team Style Clusters",
+    subtitle = "Teams labeled by name in PCA space",
+    x = "Principal Component 1",
+    y = "Principal Component 2",
+    color = "Cluster"
+  )
+loadings <- pca_final$rotation
+loadings
+scores <- pca_final$x
+head(scores)
+eigenvalues <- pca_final$sdev^2
+eigenvalues
+variance_explained <- eigenvalues / sum(eigenvalues)
+cumulative_variance <- cumsum(variance_explained)
+
+tibble(
+  PC = paste0("PC", seq_along(eigenvalues)),
+  Eigenvalue = eigenvalues,
+  Variance_Explained = variance_explained,
+  Cumulative_Variance = cumulative_variance
+)
+
+
+tibble(
+  PC = factor(paste0("PC", seq_along(eigenvalues)), levels = paste0("PC", seq_along(eigenvalues))),
+  Eigenvalue = eigenvalues
+) %>%
+  ggplot(aes(x = PC, y = Eigenvalue, group = 1)) +
+  geom_line() +
+  geom_point(size = 3) +
+  theme_minimal(base_size = 13) +
+  labs(title = "Scree Plot", y = "Eigenvalue", x = "Principal Component")
+tibble(
+  PC = paste0("PC", seq_along(eigenvalues)),
+  Variance = variance_explained
+) %>%
+  ggplot(aes(x = PC, y = Variance)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = scales::percent(Variance, accuracy = 0.1)), vjust = -0.3) +
+  theme_minimal(base_size = 13) +
+  labs(title = "Variance Explained by Each Principal Component",
+       x = "Principal Component",
+       y = "Proportion of Variance Explained")
+```
+# Step 11 — Radar Plot
+```{r}
+
+# --- Prepare data for radar chart
+radar_data <- cluster_profiles %>%
+  select(-rank) %>%   # drop rank if present
+  pivot_longer(
+    cols = -cluster,
+    names_to = "metric",
+    values_to = "z_score"
+  )
+
+# --- Define range for each metric (needed by fmsb)
+max_min <- radar_data %>%
+  group_by(metric) %>%
+  summarise(max = 2, min = -2)
+
+# --- Convert to wide format with cluster as rows
+cluster_radar <- cluster_profiles %>%
+  select(-rank) %>%
+  column_to_rownames("cluster")
+
+# --- Add max and min rows (required for radar chart)
+radar_ready <- rbind(
+  rep(2, ncol(cluster_radar)),   # top range
+  rep(-2, ncol(cluster_radar)),  # bottom range
+  cluster_radar
+)
+
+# --- Define colors (6 clusters)
+colors <- brewer.pal(6, "Dark2")
+
+
+
+# ============================================================
+# 🎨 Radar Chart — All Clusters Together
+# ============================================================
+
+radarchart(
+  radar_ready,
+  axistype = 1,                         # Type of axis
+  pcol = colors,                        # Line colors
+  pfcol = scales::alpha(colors, 0.25),  # Transparent fill
+  plwd = 2,
+  plty = 1,
+  cglcol = "grey",                      # Grid line color
+  cglty = 1,                            # Grid line type
+  cglwd = 0.8,                          # Grid line width
+  axislabcol = "grey30",                # Axis label color
+  caxislabels = c("-2", "-1", "0", "1", "2"),
+  vlcex = 0.7,                          # Label size
+  title = "Cluster Profiles — Tactical Fingerprints"
+)
+
+# --- Legend
+legend(
+  x = 2, y = 1,   
+  legend = cluster_labels,
+  col = colors,
+  pch = 20,
+  pt.cex = 1.5,
+  bty = "n",
+  text.col = "black",
+  cex = 0.8,
+  xpd = TRUE        
+)
+
+```
+
+# Step 11 — Team per cluster
+```{r}
+team_clusters %>%
+  group_by(cluster_name) %>%
+  summarise(
+    teams = paste0(unique(paste0(team, " (", rank, ")")), collapse = ", ")
+  )
+```
+
